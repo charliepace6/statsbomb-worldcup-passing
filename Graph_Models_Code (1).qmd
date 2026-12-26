@@ -1,0 +1,1039 @@
+---
+title: "StatsBomb: Argentina's 2022 World Cup Passing Networks"
+date: "2026-12-05"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  echo: true
+  message: false
+  warning: true
+---
+
+```{=html}
+<!--
+Packages needed (install once in the R console, NOT inside this file):
+  install.packages(c("tidyverse", "ggsoccer", "igraph", "glasso", "remotes"))
+  remotes::install_github("statsbomb/StatsBombR")
+Data are pulled from StatsBomb's free open data, so an internet connection is required.
+-->
+```
+
+```{r}
+library(tidyverse)
+library(StatsBombR)
+library(ggsoccer)
+library(igraph)
+library(glasso)
+
+set.seed(2026)
+```
+
+```{r}
+# See which competitions/seasons are available
+Comp <- FreeCompetitions()
+
+# Filter to what you want (example: FIFA World Cup)
+Comp <- FreeCompetitions() %>%
+  filter(competition_name == "FIFA World Cup", season_name == "2022")
+
+Matches <- FreeMatches(Comp)
+StatsBombData <- free_allevents(MatchesDF = Matches, Parallel = TRUE) %>% allclean()
+
+```
+
+```{r}
+
+StatsBombData <- StatsBombData %>%
+  mutate(loc_chr = as.character(location),
+         loc_chr = str_remove_all(loc_chr, "[^0-9.,-]")) %>%   # drops c, (, ), quotes, spaces
+  separate(loc_chr, into = c("location.x", "location.y"),
+           sep = ",", extra = "drop", fill = "right", convert = TRUE)
+```
+
+## Heat maps
+
+Heatmaps describe the spatial distribution of completed pass origins, not time in possession or causal effects of score state. The first comparison is restricted to the Argentina–France final.
+
+```{r}
+final_id <- Matches %>%
+  filter((home_team.home_team_name == "Argentina" & away_team.away_team_name == "France") |
+         (home_team.home_team_name == "France" & away_team.away_team_name == "Argentina")) %>%
+  pull(match_id)
+stopifnot(length(final_id) == 1)
+
+plot_data <- StatsBombData %>%
+  filter(match_id == final_id, period < 5, type.name == "Pass",
+         is.na(pass.outcome.name), !is.na(pass.recipient.name),
+         !is.na(location.x), !is.na(location.y),
+         team.name %in% c("Argentina", "France"))
+
+ggplot(plot_data, aes(location.x, location.y)) +
+  annotate_pitch(dimensions = pitch_statsbomb) +
+  stat_density_2d(aes(fill = after_stat(level)),
+                  geom = "polygon", alpha = 0.4, bins = 10) +
+  scale_fill_gradient(low = "yellow", high = "red") +
+  coord_fixed() +
+  facet_wrap(~ team.name) +
+  theme_pitch() +
+  theme(legend.position = "none")
+```
+
+## Passing network for a single match (average positions)
+
+```{r}
+example_match_id <- 3857276
+
+passes <- StatsBombData %>%
+  filter(type.name == "Pass", period < 5, match_id == example_match_id) %>%
+  mutate(end_chr = str_remove_all(as.character(pass.end_location), "[^0-9.,-]")) %>%
+  separate(end_chr, into = c("end.x", "end.y"),
+           sep = ",", extra = "drop", fill = "right", convert = TRUE) %>%
+  filter(!is.na(location.x), !is.na(end.x)) %>%
+  mutate(completed = is.na(pass.outcome.name))
+
+# check it before going further
+passes %>% count(team.name)
+```
+
+```{r}
+first_sub <- StatsBombData %>%
+  filter(match_id == example_match_id, type.name == "Substitution") %>%
+  group_by(team.name) %>% summarise(first_sub = min(minute))
+
+cutoff <- min(first_sub$first_sub)
+
+m <- passes %>% filter(completed, minute < cutoff)
+
+nodes <- m %>% group_by(team.name, player.name) %>%
+  summarise(x = mean(location.x), y = mean(location.y), n = n(), .groups = "drop")
+
+edges <- m %>% group_by(team.name, player.name, pass.recipient.name) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  filter(n >= 2) %>%
+  left_join(nodes %>% select(team.name, player.name, x, y),
+            by = c("team.name", "player.name")) %>%
+  left_join(nodes %>% select(team.name, pass.recipient.name = player.name,
+                             xend = x, yend = y),
+            by = c("team.name", "pass.recipient.name")) %>%
+  filter(!is.na(xend))
+
+ggplot() +
+  annotate_pitch(dimensions = pitch_statsbomb) +
+  geom_segment(data = edges, aes(x, y, xend = xend, yend = yend, linewidth = n),
+               alpha = 0.5, color = "steelblue") +
+  geom_point(data = nodes, aes(x, y, size = n), color = "navy") +
+  scale_linewidth(range = c(0.3, 2.5)) +
+  coord_fixed() +
+  facet_wrap(~ team.name) +
+  theme_pitch() +
+  theme(legend.position = "none")
+```
+
+## Formation-based position passing network
+
+```{r}
+# Theoretical spots on the StatsBomb pitch (120 x 80, attacking left -> right).
+# In StatsBomb data, left-sided positions have LOW y and right-sided have HIGH y.
+pos_coords <- tribble(
+  ~position.name,               ~abbr, ~px,  ~py,
+  "Goalkeeper",                 "GK",    6,   40,
+  "Right Back",                 "RB",   35,   72,
+  "Right Center Back",          "RCB",  28,   53,
+  "Center Back",                "CB",   28,   40,
+  "Left Center Back",           "LCB",  28,   27,
+  "Left Back",                  "LB",   35,    8,
+  "Right Wing Back",            "RWB",  52,   74,
+  "Left Wing Back",             "LWB",  52,    6,
+  "Right Defensive Midfield",   "RDM",  46,   55,
+  "Center Defensive Midfield",  "CDM",  46,   40,
+  "Left Defensive Midfield",    "LDM",  46,   25,
+  "Right Midfield",             "RM",   65,   72,
+  "Right Center Midfield",      "RCM",  62,   53,
+  "Center Midfield",            "CM",   62,   40,
+  "Left Center Midfield",       "LCM",  62,   27,
+  "Left Midfield",              "LM",   65,    8,
+  "Right Attacking Midfield",   "RAM",  80,   56,
+  "Center Attacking Midfield",  "CAM",  80,   40,
+  "Left Attacking Midfield",    "LAM",  80,   24,
+  "Right Wing",                 "RW",   96,   72,
+  "Left Wing",                  "LW",   96,    8,
+  "Right Center Forward",       "RCF", 102,   50,
+  "Center Forward",             "CF",  106,   40,
+  "Left Center Forward",        "LCF", 102,   30,
+  "Secondary Striker",          "SS",   96,   40
+)
+```
+
+```{r}
+min_passes <- 3   # hide position pairs with fewer completed passes than this
+
+# Which position each player held (most common position before the first sub)
+pos_lookup <- StatsBombData %>%
+  filter(match_id == example_match_id, period < 5, minute < cutoff,
+         !is.na(player.name), !is.na(position.name)) %>%
+  count(team.name, player.name, position.name) %>%
+  group_by(team.name, player.name) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(team.name, player.name, pos = position.name)
+
+# Formation label for the facet titles
+formations <- StatsBombData %>%
+  filter(match_id == example_match_id, type.name == "Starting XI") %>%
+  transmute(team.name, team_label = paste0(team.name, " (", tactics.formation, ")"))
+
+# Completed passes mapped to passer position -> recipient position
+pos_passes <- passes %>%
+  filter(completed, minute < cutoff, !is.na(pass.recipient.name)) %>%
+  left_join(pos_lookup %>% rename(from_pos = pos),
+            by = c("team.name", "player.name")) %>%
+  left_join(pos_lookup %>% rename(to_pos = pos, pass.recipient.name = player.name),
+            by = c("team.name", "pass.recipient.name")) %>%
+  filter(!is.na(from_pos), !is.na(to_pos), from_pos != to_pos)
+
+pos_edges <- pos_passes %>%
+  count(team.name, from_pos, to_pos, name = "n") %>%
+  filter(n >= min_passes) %>%
+  left_join(pos_coords %>% select(position.name, x = px, y = py),
+            by = c("from_pos" = "position.name")) %>%
+  left_join(pos_coords %>% select(position.name, xend = px, yend = py),
+            by = c("to_pos" = "position.name")) %>%
+  left_join(formations, by = "team.name")
+
+pos_nodes <- pos_lookup %>%
+  left_join(pos_coords, by = c("pos" = "position.name")) %>%
+  left_join(pos_passes %>% count(team.name, pos = from_pos, name = "made"),
+            by = c("team.name", "pos")) %>%
+  mutate(made = replace_na(made, 0),
+         surname = word(player.name, -1)) %>%
+  left_join(formations, by = "team.name")
+```
+
+```{r}
+#| fig-width: 14
+#| fig-height: 6
+ggplot() +
+  annotate_pitch(dimensions = pitch_statsbomb, fill = "grey95", colour = "grey60") +
+  # curved arrows so A->B and B->A don't sit on top of each other
+  geom_curve(data = pos_edges,
+             aes(x = x, y = y, xend = xend, yend = yend,
+                 linewidth = n, colour = n),
+             curvature = 0.2, alpha = 0.8,
+             arrow = arrow(length = unit(2.5, "mm"), type = "closed")) +
+  geom_point(data = pos_nodes, aes(px, py, size = made),
+             shape = 21, fill = "white", colour = "black", stroke = 1) +
+  geom_text(data = pos_nodes, aes(px, py, label = abbr), size = 3, fontface = "bold") +
+  geom_text(data = pos_nodes, aes(px, py + 6, label = surname), size = 2.8) +
+  scale_y_reverse() +                       # left side of the team at the top
+  scale_colour_gradient(low = "#9ecae1", high = "#08306b", name = "Passes") +
+  scale_linewidth(range = c(0.4, 3), name = "Passes") +
+  scale_size(range = c(6, 12), guide = "none") +
+  guides(colour = guide_legend(), linewidth = guide_legend()) +
+  coord_fixed() +
+  facet_wrap(~ team_label) +
+  theme_pitch() +
+  labs(title = "Passing between positions (completed passes, before first substitution)",
+       subtitle = "Arrow thickness/darkness = number of passes; circle size = passes made")
+```
+
+```{r}
+#| fig-width: 14
+#| fig-height: 6
+# Frequency matrix: rows = passer position, columns = recipient position
+pos_matrix <- pos_passes %>%
+  count(team.name, from_pos, to_pos, name = "n") %>%
+  left_join(pos_coords %>% select(position.name, from_abbr = abbr, from_x = px),
+            by = c("from_pos" = "position.name")) %>%
+  left_join(pos_coords %>% select(position.name, to_abbr = abbr, to_x = px),
+            by = c("to_pos" = "position.name"))
+
+ggplot(pos_matrix, aes(reorder(to_abbr, to_x), reorder(from_abbr, -from_x), fill = n)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = n), size = 3) +
+  scale_fill_gradient(low = "white", high = "#08306b", name = "Passes") +
+  facet_wrap(~ team.name, scales = "free") +
+  labs(x = "Pass recipient position", y = "Passer position") +
+  theme_minimal()
+```
+
+## Argentina across the tournament
+
+```{r}
+arg_matches <- Matches %>%
+  filter(home_team.home_team_name == "Argentina" |
+         away_team.away_team_name == "Argentina") %>%
+  pull(match_id)
+stopifnot(length(arg_matches) == 7L, !anyDuplicated(arg_matches))
+
+# all completed passes, regular + extra time (no shootout)
+all_passes <- StatsBombData %>%
+  filter(type.name == "Pass", period < 5,
+         is.na(pass.outcome.name), !is.na(pass.recipient.name))
+
+build_graph <- function(df) {
+  df %>%
+    count(player.name, pass.recipient.name, name = "weight") %>%
+    filter(player.name != pass.recipient.name) %>%
+    graph_from_data_frame(directed = TRUE)
+}
+
+# team-level stats
+net_stats <- function(df) {
+  g  <- build_graph(df)
+  gu <- as.undirected(g, mode = "collapse", edge.attr.comb = "sum")
+  tibble(n_players   = vcount(g),
+         density     = edge_density(g),
+         clustering  = transitivity(gu, type = "global"),
+         avg_path    = mean_distance(g, directed = TRUE, weights = 1 / E(g)$weight))
+}
+
+# player-level stats
+player_stats <- function(df) {
+  g  <- build_graph(df)
+  gu <- as.undirected(g, mode = "collapse", edge.attr.comb = "sum")
+  tibble(player      = V(g)$name,
+         in_degree   = strength(g, mode = "in"),
+         out_degree  = strength(g, mode = "out"),
+         betweenness = betweenness(g, directed = TRUE, weights = 1 / E(g)$weight),
+         clustering  = transitivity(gu, type = "local"))
+}
+
+# every team in every match (gives context for Argentina)
+team_match_stats <- all_passes %>%
+  group_by(match_id, team.name) %>%
+  group_modify(~ net_stats(.x)) %>%
+  ungroup()
+
+# Argentina's key players across the tournament
+arg_players <- all_passes %>%
+  filter(team.name == "Argentina") %>%
+  player_stats() %>%
+  arrange(desc(betweenness))
+```
+
+```{r}
+arg_events <- StatsBombData %>%
+  filter(match_id %in% arg_matches, period < 5) %>%
+  arrange(match_id, index) %>%
+  group_by(match_id) %>%
+  mutate(
+    arg_goal = (type.name == "Shot" & shot.outcome.name %in% "Goal" & team.name == "Argentina") |
+               (type.name == "Own Goal For" & team.name == "Argentina"),
+    opp_goal = (type.name == "Shot" & shot.outcome.name %in% "Goal" & team.name != "Argentina") |
+               (type.name == "Own Goal For" & team.name != "Argentina"),
+    diff  = (cumsum(arg_goal) - arg_goal) - (cumsum(opp_goal) - opp_goal),
+    state = case_when(diff > 0 ~ "Leading", diff < 0 ~ "Trailing", TRUE ~ "Tied")
+  ) %>%
+  ungroup()
+
+arg_events %>%
+  filter(team.name == "Argentina", type.name == "Pass",
+         is.na(pass.outcome.name), !is.na(pass.recipient.name),
+         !is.na(location.x), !is.na(location.y)) %>%
+  ggplot(aes(location.x, location.y)) +
+  annotate_pitch(dimensions = pitch_statsbomb) +
+  stat_density_2d(aes(fill = after_stat(level)), geom = "polygon", alpha = 0.4, bins = 10) +
+  scale_fill_gradient(low = "yellow", high = "red") +
+  coord_fixed() + facet_wrap(~ state) + theme_pitch() +
+  theme(legend.position = "none")
+```
+
+```{r}
+arg_passes_state <- all_passes %>%
+  filter(team.name == "Argentina", match_id %in% arg_matches) %>%
+  left_join(arg_events %>% select(match_id, index, state), by = c("match_id", "index"))
+
+state_stats <- arg_passes_state %>%
+  group_by(state) %>%
+  group_modify(~ net_stats(.x))
+```
+
+```{r}
+# Score state for every Argentina event (skip if you already have arg_events)
+arg_events <- StatsBombData %>%
+  filter(match_id %in% arg_matches, period < 5) %>%
+  arrange(match_id, index) %>%
+  group_by(match_id) %>%
+  mutate(
+    arg_goal = (type.name == "Shot" & shot.outcome.name %in% "Goal" & team.name == "Argentina") |
+               (type.name == "Own Goal For" & team.name == "Argentina"),
+    opp_goal = (type.name == "Shot" & shot.outcome.name %in% "Goal" & team.name != "Argentina") |
+               (type.name == "Own Goal For" & team.name != "Argentina"),
+    diff  = (cumsum(arg_goal) - arg_goal) - (cumsum(opp_goal) - opp_goal),
+    state = case_when(diff > 0 ~ "Leading", diff < 0 ~ "Trailing", TRUE ~ "Tied")
+  ) %>%
+  ungroup()
+
+arg_passes <- all_passes %>%
+  filter(team.name == "Argentina", match_id %in% arg_matches) %>%
+  left_join(arg_events %>% select(match_id, index, state), by = c("match_id", "index"))
+
+# Build nodes (average passing position) and edges (pass counts) for each panel.
+# df needs a column called `panel` that says which facet each pass belongs to.
+make_network <- function(df, min_edge = 5) {
+  nodes <- df %>%
+    group_by(panel, player.name) %>%
+    summarise(x = mean(location.x), y = mean(location.y), n = n(), .groups = "drop") %>%
+    mutate(label = case_when(str_detect(player.name, "Messi") ~ "Messi",
+                             TRUE ~ word(player.name, -1)))   # add more renames if needed
+
+  edges <- df %>%
+    count(panel, player.name, pass.recipient.name, name = "n") %>%
+    filter(n >= min_edge) %>%
+    left_join(nodes %>% select(panel, player.name, x, y),
+              by = c("panel", "player.name")) %>%
+    left_join(nodes %>% select(panel, pass.recipient.name = player.name, xend = x, yend = y),
+              by = c("panel", "pass.recipient.name")) %>%
+    filter(!is.na(xend))
+
+  list(nodes = nodes, edges = edges)
+}
+
+plot_network <- function(net) {
+  ggplot() +
+    annotate_pitch(dimensions = pitch_statsbomb, fill = "grey95", colour = "grey60") +
+    geom_curve(data = net$edges,
+               aes(x, y, xend = xend, yend = yend, linewidth = n),
+               curvature = 0.12, alpha = 0.5, colour = "steelblue",
+               arrow = arrow(length = unit(1.8, "mm"), type = "closed")) +
+    geom_point(data = net$nodes, aes(x, y, size = n), colour = "navy") +
+    geom_text(data = net$nodes, aes(x, y - 4, label = label), size = 2.5) +
+    scale_y_reverse() +                       # same orientation as your formation plot
+    scale_linewidth(range = c(0.3, 2.5), name = "Passes") +
+    scale_size(range = c(2, 7), guide = "none") +
+    coord_fixed() +
+    theme_pitch()
+}
+```
+
+### Passing networks: one plot per game and per score state
+
+```{r}
+# Prints one full-size plot per panel (game or score state) instead of one faceted figure
+plot_each <- function(net, plot_fun, title_prefix) {
+  for (p in levels(net$nodes$panel)) {
+    one <- list(nodes = net$nodes %>% filter(as.character(panel) == p),
+                edges = net$edges %>% filter(as.character(panel) == p))
+    if (nrow(one$nodes) == 0) next
+    print(plot_fun(one) +
+            labs(title = paste(title_prefix, p),
+                 subtitle = "Line thickness = completed passes; circle size = passes made"))
+  }
+}
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6.7
+state_net <- arg_passes %>%
+  filter(!is.na(state)) %>%
+  mutate(panel = factor(state, levels = c("Leading", "Tied", "Trailing"))) %>%
+  make_network(min_edge = 5)
+
+plot_each(state_net, plot_network, "Argentina passing network when")
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6.7
+match_labels <- Matches %>%
+  filter(match_id %in% arg_matches) %>%
+  mutate(is_home   = home_team.home_team_name == "Argentina",
+         opp       = if_else(is_home, away_team.away_team_name, home_team.home_team_name),
+         arg_goals = if_else(is_home, home_score, away_score),
+         opp_goals = if_else(is_home, away_score, home_score),
+         label     = paste0("vs ", opp, " (", arg_goals, "-", opp_goals, ")")) %>%
+  arrange(match_date) %>%
+  select(match_id, label)
+
+game_net <- arg_passes %>%
+  left_join(match_labels, by = "match_id") %>%
+  mutate(panel = factor(label, levels = match_labels$label)) %>%
+  make_network(min_edge = 4)
+
+plot_each(game_net, plot_network, "Argentina passing network:")
+```
+
+```{r}
+# Which position each player held in each game (most common one)
+pos_lookup_all <- StatsBombData %>%
+  filter(match_id %in% arg_matches, team.name == "Argentina", period < 5,
+         !is.na(player.name), !is.na(position.name)) %>%
+  count(match_id, player.name, position.name) %>%
+  group_by(match_id, player.name) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(match_id, pass.recipient.name = player.name, to_pos = position.name)
+
+# Passer position comes from the pass event itself; recipient position from the lookup
+arg_pos_passes <- arg_passes %>%
+  rename(from_pos = position.name) %>%
+  left_join(pos_lookup_all, by = c("match_id", "pass.recipient.name")) %>%
+  filter(!is.na(from_pos), !is.na(to_pos), from_pos != to_pos)
+
+# Check: any positions missing from pos_coords? (should print character(0))
+setdiff(unique(c(arg_pos_passes$from_pos, arg_pos_passes$to_pos)), pos_coords$position.name)
+
+make_pos_network <- function(df, min_edge = 5) {
+  edges <- df %>%
+    count(panel, from_pos, to_pos, name = "n") %>%
+    filter(n >= min_edge) %>%
+    left_join(pos_coords %>% select(position.name, x = px, y = py),
+              by = c("from_pos" = "position.name")) %>%
+    left_join(pos_coords %>% select(position.name, xend = px, yend = py),
+              by = c("to_pos" = "position.name"))
+
+  nodes <- df %>%
+    count(panel, from_pos, player.name, name = "n") %>%
+    group_by(panel, from_pos) %>%
+    summarise(made = sum(n),
+              top_player = word(player.name[which.max(n)], -1),  # player with most passes there
+              .groups = "drop") %>%
+    left_join(pos_coords, by = c("from_pos" = "position.name"))
+
+  list(edges = edges, nodes = nodes)
+}
+
+plot_pos_network <- function(net) {
+  ggplot() +
+    annotate_pitch(dimensions = pitch_statsbomb, fill = "grey95", colour = "grey60") +
+    geom_curve(data = net$edges,
+               aes(x = x, y = y, xend = xend, yend = yend, linewidth = n, colour = n),
+               curvature = 0.2, alpha = 0.8,
+               arrow = arrow(length = unit(2, "mm"), type = "closed")) +
+    geom_point(data = net$nodes, aes(px, py, size = made),
+               shape = 21, fill = "white", colour = "black", stroke = 0.8) +
+    geom_text(data = net$nodes, aes(px, py, label = abbr), size = 2.5, fontface = "bold") +
+    geom_text(data = net$nodes, aes(px, py + 6, label = top_player), size = 2.3) +
+    scale_y_reverse() +
+    scale_colour_gradient(low = "#9ecae1", high = "#08306b", name = "Passes") +
+    scale_linewidth(range = c(0.3, 2.5), name = "Passes") +
+    scale_size(range = c(4, 9), guide = "none") +
+    guides(colour = guide_legend(), linewidth = guide_legend()) +
+    coord_fixed() +
+    theme_pitch()
+}
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6.7
+game_pos_net <- arg_pos_passes %>%
+  left_join(match_labels, by = "match_id") %>%
+  mutate(panel = factor(label, levels = match_labels$label)) %>%
+  make_pos_network(min_edge = 5)
+
+plot_each(game_pos_net, plot_pos_network, "Argentina formation passing:")
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6.7
+state_pos_net <- arg_pos_passes %>%
+  filter(!is.na(state)) %>%
+  mutate(panel = factor(state, levels = c("Leading", "Tied", "Trailing"))) %>%
+  make_pos_network(min_edge = 5)
+
+plot_each(state_pos_net, plot_pos_network, "Argentina formation passing when")
+```
+
+## Graph statistics (Lecture 9)
+
+These summaries describe the topology of an observed interaction network; they do not establish conditional independence. The five-pass threshold is descriptive, not a statistical significance threshold.
+
+Unweighted, undirected passing graph for each team in each Argentina game: nodes are the players who passed or received, and two players are connected if they completed at least `min_edge` passes to each other (either direction).
+
+```{r}
+# Unweighted, undirected passing graph (as in Lecture 9)
+make_graph <- function(df, min_edge = 5) {
+  players <- tibble(name = unique(c(df$player.name, df$pass.recipient.name)))
+  edges <- df %>%
+    filter(player.name != pass.recipient.name) %>%
+    mutate(a = pmin(player.name, pass.recipient.name),
+           b = pmax(player.name, pass.recipient.name)) %>%
+    count(a, b, name = "n") %>%
+    filter(n >= min_edge) %>%
+    select(a, b)
+  graph_from_data_frame(edges, directed = FALSE, vertices = players)
+}
+
+graph_summary <- function(g) {
+  d <- distances(g)
+  d <- d[upper.tri(d)]
+  # lecture definition: plain mean if connected, harmonic version otherwise
+  avg_path <- if (all(is.finite(d))) mean(d) else 1 / mean(1 / d)
+  tibble(
+    n_players  = vcount(g),
+    n_edges    = ecount(g),
+    density    = edge_density(g),
+    avg_degree = mean(degree(g)),
+    max_degree = max(degree(g)),
+    clustering = mean(transitivity(g, type = "local", isolates = "NaN"), na.rm = TRUE),
+    avg_path   = avg_path
+  )
+}
+```
+
+### Argentina vs opponent, by game
+
+```{r}
+game_graph_stats <- all_passes %>%
+  filter(match_id %in% arg_matches) %>%
+  group_by(match_id, team.name) %>%
+  group_modify(~ graph_summary(make_graph(.x, min_edge = 5))) %>%
+  ungroup() %>%
+  left_join(match_labels, by = "match_id") %>%
+  mutate(side  = if_else(team.name == "Argentina", "Argentina", "Opponent"),
+         label = factor(label, levels = match_labels$label))
+
+game_graph_stats %>%
+  select(label, team.name, n_players, n_edges, density, avg_degree,
+         max_degree, clustering, avg_path) %>%
+  arrange(label, desc(team.name == "Argentina")) %>%
+  knitr::kable(digits = 2)
+```
+
+```{r}
+#| fig-width: 9
+#| fig-height: 9
+game_graph_stats %>%
+  pivot_longer(c(density, avg_degree, clustering),
+               names_to = "metric", values_to = "value") %>%
+  ggplot(aes(label, value, fill = side)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ metric, scales = "free_y", ncol = 1) +
+  scale_fill_manual(values = c(Argentina = "#75AADB", Opponent = "grey50")) +
+  labs(x = NULL, y = NULL, fill = NULL,
+       title = "Passing network statistics: Argentina vs opponent, by game") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+### Argentina players: degree and betweenness
+
+```{r}
+arg_player_graph <- all_passes %>%
+  filter(match_id %in% arg_matches, team.name == "Argentina") %>%
+  group_by(match_id) %>%
+  group_modify(~ {
+    g <- make_graph(.x, min_edge = 5)
+    tibble(player      = V(g)$name,
+           degree      = degree(g),
+           betweenness = betweenness(g, directed = FALSE))
+  }) %>%
+  ungroup()
+
+arg_player_summary <- arg_player_graph %>%
+  group_by(player) %>%
+  summarise(games = n(),
+            avg_degree      = mean(degree),
+            avg_betweenness = mean(betweenness),
+            .groups = "drop") %>%
+  filter(games >= 4) %>%      # players with enough games to compare
+  arrange(desc(avg_betweenness))
+
+knitr::kable(arg_player_summary, digits = 2)
+```
+
+## Probabilistic interpretation of passing edges (Lectures 1–2)
+
+Let $A$ denote the passer, $B$ the recipient, and $S$ the score state of a randomly selected completed Argentina pass. The directed count $n_{ij}^{(s)}$ measures observed passes from player $i$ to player $j$ in state $s$. Normalizing by all completed outgoing passes from player $i$ in that state gives
+
+$$\widehat{P}(B=j\mid A=i,S=s)=\frac{n_{ij}^{(s)}}{\sum_k n_{ik}^{(s)}}.$$
+
+This is the empirical conditional recipient distribution, not a pass-completion probability, partial correlation, or causal effect. Its denominator includes every observed outgoing completed pass (including edges hidden in the original figures). The distribution is undefined when the passer has no observed completed passes in a state. It averages over opponents, lineups and match times, so a zero can reflect unavailability or limited exposure rather than tactical avoidance.
+
+```{r}
+pass_probabilities <- arg_passes %>%
+  filter(!is.na(state), !is.na(player.name),
+         !is.na(pass.recipient.name), player.name != pass.recipient.name) %>%
+  count(state, player.name, pass.recipient.name, name = "n") %>%
+  group_by(state, player.name) %>%
+  mutate(outgoing = sum(n), probability = n / outgoing) %>%
+  ungroup()
+
+stopifnot(all(abs((pass_probabilities %>%
+  group_by(state, player.name) %>% summarise(total = sum(probability),
+  .groups = "drop"))$total - 1) < 1e-8))
+
+# Sample sizes by score state: report these alongside probability plots.
+pass_probabilities %>% group_by(state) %>%
+  summarise(completed_passes = sum(n), .groups = "drop") %>%
+  knitr::kable()
+
+# Messi's five most frequent recipients within each state.
+pass_probabilities %>% filter(str_detect(player.name, "Messi")) %>%
+  group_by(state) %>% slice_max(probability, n = 5, with_ties = FALSE) %>%
+  ungroup() %>% select(state, pass.recipient.name, n, outgoing, probability) %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 5
+pass_probabilities %>%
+  filter(str_detect(player.name, "Messi")) %>%
+  group_by(state) %>% slice_max(probability, n = 5, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(recipient = word(pass.recipient.name, -1)) %>%
+  ggplot(aes(recipient, probability, fill = state)) +
+  geom_col() + facet_wrap(~state, scales = "free_x") +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "Messi: empirical recipient probabilities by score state",
+       subtitle = "Top five recipients per state; denominator = all completed outgoing passes",
+       x = NULL, y = "Conditional probability") +
+  theme_minimal() + theme(legend.position = "none",
+    axis.text.x = element_text(angle = 40, hjust = 1))
+```
+
+## Directed graphical model (Lecture 10)
+
+The original player network can contain cycles (e.g., two players passing back and forth), and therefore is not a DAG. Instead, define three categorical random variables for a completed pass: score state $S$, passer role $A_r$, and recipient role $B_r$. We aggregate positions into six tactical groups to reduce sparse cells and changing lineups. The passer's role is its recorded position at the event; the recipient's role is approximated by its most frequent recorded position in the match. This approximation does not track every tactical change.
+
+The full DAG has arrows $S\to A_r$, $S\to B_r$, and $A_r\to B_r$ and factorizes as
+
+$$p(s,a,b)=p(s)p(a\mid s)p(b\mid a,s).$$
+
+It is saturated and imposes no conditional independence among these variables. Removing $S\to B_r$ gives the reduced DAG $S\to A_r\to B_r$, which implies $B_r\perp S\mid A_r$. Comparing the models asks whether score state improves recipient-role prediction after conditioning on passer role. The arrows express a chosen factorization, not identified causal effects.
+
+```{r}
+role_group <- function(pos) {
+  pos <- stringr::str_squish(as.character(pos))
+  dplyr::case_when(
+    pos == "Goalkeeper" ~ "GK",
+    str_detect(pos, "Center Back") ~ "CB",
+    str_detect(pos, "Back") ~ "FB/WB",
+    str_detect(pos, "Attacking Midfield|Wing$|^(Left|Right) Midfield$") ~ "AM/W",
+    str_detect(pos, "Midfield") ~ "DM/CM",
+    str_detect(pos, "Forward|Striker") ~ "FW",
+    TRUE ~ NA_character_
+  )
+}
+roles <- c("GK", "CB", "FB/WB", "DM/CM", "AM/W", "FW")
+states <- c("Leading", "Tied", "Trailing")
+
+# Do not use arg_pos_passes here: it excludes within-position passes.
+# Keep the variables needed for the models, not the StatsBomb event id.
+stopifnot(nrow(arg_passes) > 0L)
+role_passes_raw <- arg_passes %>%
+  dplyr::select(match_id, period, minute, position.name,
+                pass.recipient.name, state) %>%
+  dplyr::left_join(pos_lookup_all, by = c("match_id", "pass.recipient.name")) %>%
+  dplyr::mutate(A = role_group(position.name), B = role_group(to_pos),
+                S = as.character(state))
+
+stopifnot(nrow(role_passes_raw) == nrow(arg_passes))
+role_passes <- role_passes_raw %>%
+  dplyr::filter(A %in% roles, B %in% roles, S %in% states) %>%
+  dplyr::select(match_id, period, minute, A, B, S)
+
+tibble(all_passes = nrow(arg_passes),
+       missing_passer_role = sum(is.na(role_passes_raw$A)),
+       missing_recipient_role = sum(is.na(role_passes_raw$B)),
+       missing_score_state = sum(!role_passes_raw$S %in% states),
+       mapped_passes = nrow(role_passes),
+       mapped_fraction = nrow(role_passes) / nrow(arg_passes)) %>%
+  knitr::kable(digits = 3)
+
+if (nrow(role_passes) == 0L ||
+    !base::setequal(unique(role_passes$match_id), arg_matches)) {
+  stop("Role mapping failed or omitted a match. Check the mapping diagnostic table above.")
+}
+role_passes %>% dplyr::count(S, name = "mapped_passes") %>% knitr::kable()
+
+# Conditional probability table with add-one smoothing for sparse cells.
+fit_cpt <- function(train, full = TRUE, alpha = 1) {
+  if (full) {
+    train %>%
+      count(S, A, B, name = "n") %>%
+      tidyr::complete(S = states, A = roles, B = roles,
+                      fill = list(n = 0)) %>%
+      group_by(S, A) %>%
+      mutate(p = (n + alpha)/(sum(n) + alpha * length(roles))) %>%
+      ungroup()
+  } else {
+    train %>%
+      count(A, B, name = "n") %>%
+      tidyr::complete(A = roles, B = roles,
+                      fill = list(n = 0)) %>%
+      group_by(A) %>%
+      mutate(p = (n + alpha)/(sum(n) + alpha * length(roles))) %>%
+      ungroup()
+  }
+}
+
+# The other two factors are common to both models.
+p_state <- role_passes %>%
+  count(S, name = "n") %>%
+  tidyr::complete(S = states, fill = list(n = 0)) %>%
+  mutate(p = (n + 1)/(sum(n) + length(states)))
+
+p_passer <- role_passes %>%
+  count(S, A, name = "n") %>%
+  tidyr::complete(S = states, A = roles, fill = list(n = 0)) %>%
+  group_by(S) %>%
+  mutate(p = (n + 1)/(sum(n) + length(roles))) %>%
+  ungroup()
+
+role_cpt <- fit_cpt(role_passes)
+reduced_cpt <- fit_cpt(role_passes, full = FALSE)
+full_totals <- role_cpt %>% group_by(S, A) %>% summarise(total = sum(p), .groups = "drop")
+reduced_totals <- reduced_cpt %>% group_by(A) %>% summarise(total = sum(p), .groups = "drop")
+stopifnot(nrow(role_cpt) == length(states) * length(roles)^2,
+          nrow(reduced_cpt) == length(roles)^2,
+          all(abs(full_totals$total - 1) < 1e-8),
+          all(abs(reduced_totals$total - 1) < 1e-8))
+
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4
+role_cpt %>%
+  mutate(A = factor(A, levels = rev(roles)), B = factor(B, levels = roles),
+         S = factor(S, levels = states)) %>%
+  ggplot(aes(B, A, fill = p)) + geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.0f%%", 100*p)), size = 3) +
+  facet_wrap(~S) + scale_fill_gradient(low = "white", high = "#75AADB") +
+  labs(title = "Estimated conditional recipient-role distributions",
+       subtitle = "Rows sum to one; add-one smoothing; sparse states require caution",
+       x = "Recipient role", y = "Passer role", fill = "Probability") + theme_minimal()
+```
+
+### Predictive comparison using held-out matches
+
+We hold out each match as a complete block rather than randomly splitting individual passes. Both models predict the same recipient-role variable using the same observations. Lower mean negative log probability (log loss) is better. The comparison evaluates prediction, not a formal conditional-independence test. In particular, a state absent from training data is estimated only through smoothing; we flag these observations rather than treating them as strong evidence.
+
+```{r}
+# Use .data and .env explicitly: StatsBomb has an event-level `id` column.
+# The held-out match ID is a loop variable, not an event identifier.
+dag_cv <- purrr::map_dfr(arg_matches, function(heldout_match) {
+  train <- role_passes %>%
+    dplyr::filter(.data$match_id != .env$heldout_match)
+  test <- role_passes %>%
+    dplyr::filter(.data$match_id == .env$heldout_match) %>%
+    dplyr::mutate(state_seen = .data$S %in% train$S)
+
+  stopifnot(nrow(train) > 0L, nrow(test) > 0L,
+            nrow(train) + nrow(test) == nrow(role_passes))
+
+  full <- fit_cpt(train) %>% dplyr::select(S, A, B, p_full = p)
+  reduced <- fit_cpt(train, full = FALSE) %>%
+    dplyr::select(A, B, p_reduced = p)
+
+  predictions <- test %>%
+    dplyr::left_join(full, by = c("S", "A", "B")) %>%
+    dplyr::left_join(reduced, by = c("A", "B")) %>%
+    dplyr::transmute(match_id, S, state_seen,
+                     loss_full = -log(p_full),
+                     loss_reduced = -log(p_reduced))
+
+  stopifnot(nrow(predictions) == nrow(test),
+            all(is.finite(predictions$loss_full)),
+            all(is.finite(predictions$loss_reduced)))
+  predictions
+})
+
+# Every mapped pass must be evaluated exactly once.
+stopifnot(nrow(dag_cv) > 0L,
+          nrow(dag_cv) == nrow(role_passes),
+          base::setequal(unique(dag_cv$match_id), arg_matches))
+
+dag_cv %>% group_by(match_id) %>%
+  summarise(n = n(), unseen_state_passes = sum(!state_seen),
+            full = mean(loss_full), reduced = mean(loss_reduced),
+            improvement = reduced - full, .groups = "drop") %>%
+  left_join(match_labels, by = "match_id") %>%
+  select(label, n, unseen_state_passes, full, reduced, improvement) %>%
+  knitr::kable(digits = 4)
+
+dag_cv %>% summarise(n = n(), full = mean(loss_full),
+  reduced = mean(loss_reduced), improvement = reduced - full) %>% knitr::kable(digits = 4)
+
+dag_cv %>% group_by(S, state_seen) %>%
+  summarise(n = n(), full = mean(loss_full), reduced = mean(loss_reduced),
+            improvement = reduced - full, .groups = "drop") %>% knitr::kable(digits = 4)
+```
+
+## Exploratory Gaussian graphical model (Lectures 7–8)
+
+A passing count does not measure partial correlation. To estimate a GGM, we need repeated multivariate observations. We divide the regulation portion of each match into nonoverlapping five minute windows, excluding added time and extra time. Each observation records the number of completed outgoing passes by each of the six passer-role groups, with zeros retained. To reduce skew, we use $X_{wr}=\log(1+C_{wr})$, where $C_{wr}$ is the count for role $r$ in window $w$. We do not normalize counts to shares, which would impose a constant-sum constraint.
+
+Under a multivariate Gaussian working model $X\sim N_d(\mu,\Sigma)$, the precision matrix $\Theta=\Sigma^{-1}$ encodes conditional dependence:
+
+$$\rho^*_{ij}=-\frac{\Theta_{ij}}{\sqrt{\Theta_{ii}\Theta_{jj}}},\qquad
+\Theta_{ij}=0\Longleftrightarrow X_i\perp X_j\mid X_{-\{i,j\}}.$$
+
+The equivalence requires the Gaussian model. The log-counts are discrete and may remain non-Gaussian, so the fitted graph is exploratory. Its edges describe conditional association between role-level passing activities, not passes exchanged between the roles. Shared team possession, changing formations, match context and temporal dependence can affect these associations.
+
+```{r}
+# Regulation only: 9 five-minute bins per half, per match (126 possible rows).
+
+
+regulation_passes <- role_passes %>%
+  filter(
+    (period == 1 & minute >= 0 & minute < 45) |
+    (period == 2 & minute >= 45 & minute < 90)
+  ) %>%
+  mutate(window = floor((minute - if_else(period == 2, 45, 0))/5))
+
+window_counts <- regulation_passes %>%
+  count(match_id, period, window, A, name = "n") %>%
+  tidyr::complete(
+    match_id = arg_matches,
+    period = 1:2,
+    window = 0:8,
+    A = roles,
+    fill = list(n = 0)
+  ) %>%
+  tidyr::pivot_wider(names_from = A, values_from = n) %>%
+  arrange(match_id, period, window)
+
+# Verify that the completed grid preserved every regulation pass.
+stopifnot(nrow(regulation_passes) > 0L,
+          nrow(window_counts) == length(arg_matches) * 18L,
+          all(roles %in% names(window_counts)))
+count_matrix <- as.matrix(dplyr::select(window_counts, dplyr::all_of(roles)))
+stopifnot(!anyNA(count_matrix), sum(count_matrix) == nrow(regulation_passes))
+X <- log1p(count_matrix)
+colnames(X) <- roles
+n_obs <- nrow(X)
+stopifnot(all(is.finite(X)), all(apply(X, 2, sd) > 0))
+
+# Quick check: 126 windows, 6 columns for the seven matches.
+tibble(windows = n_obs, role_variables = ncol(X),
+       completed_passes = sum(count_matrix)) %>% knitr::kable()
+
+```
+
+### Graphical lasso and tuning parameter selection
+
+Following Lecture 8, we select the penalty by leave-one-match-out predictive Gaussian loss. Within every fold, center and scale the log-counts using training data only. For a positive definite precision estimate, the held-out loss (up to constants common to the candidates within each fold) is $\operatorname{tr}(S_{test}\widehat{\Theta})-\log\det\widehat{\Theta}$, where $S_{test}$ is the second-moment matrix of the held-out observations centered at the training mean and scaled by the training standard deviations.
+
+```{r}
+lambda_grid <- c(0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.6, 0.8, 1)
+fit_precision <- function(Z, lambda) {
+  glasso::glasso(crossprod(Z)/nrow(Z), rho = lambda, penalize.diagonal = FALSE)$wi
+}
+cv_glasso <- purrr::map_dfr(arg_matches, function(heldout_match) {
+  train <- X[window_counts$match_id != heldout_match, , drop = FALSE]
+  test <- X[window_counts$match_id == heldout_match, , drop = FALSE]
+  stopifnot(nrow(test) == 18L, nrow(train) == n_obs - 18L)
+  mu <- colMeans(train); sig <- apply(train, 2, sd)
+  stopifnot(all(sig > 0))
+  Ztrain <- scale(train, center = mu, scale = sig)
+  Ztest <- scale(test, center = mu, scale = sig)
+  Stest <- crossprod(Ztest)/nrow(Ztest)
+  map_dfr(lambda_grid, function(lambda) {
+    theta <- fit_precision(Ztrain, lambda)
+    loss <- sum(Stest * theta) - as.numeric(determinant(theta, logarithm = TRUE)$modulus)
+    tibble(match_id = heldout_match, lambda, loss)
+  })
+})
+cv_summary <- cv_glasso %>% group_by(lambda) %>%
+  summarise(mean_loss = mean(loss), .groups = "drop")
+best_lambda <- cv_summary %>% slice_min(mean_loss, n = 1, with_ties = FALSE) %>% pull(lambda)
+Theta <- fit_precision(scale(X), best_lambda)
+dimnames(Theta) <- list(roles, roles)
+partial <- -cov2cor(Theta)
+diag(partial) <- 0
+
+tibble(windows = n_obs, roles = length(roles), lambda = best_lambda,
+       edges = sum(abs(partial[upper.tri(partial)]) > 1e-6)) %>% knitr::kable()
+```
+
+```{r}
+ggplot(cv_summary, aes(lambda, mean_loss)) + geom_line() + geom_point() +
+  geom_vline(xintercept = best_lambda, linetype = 2) +
+  labs(title = "Graphical lasso: match-block cross-validation",
+       x = "Penalty lambda", y = "Mean held-out Gaussian loss") + theme_minimal()
+```
+
+### Comparison with the observed role-passing network
+
+The following table compares two different objects on the same six roles and time windows: observed pass exchanges and estimated partial correlations in passing activity. An off-diagonal zero in the estimated precision matrix is a penalized model estimate, not proof of independence.
+
+```{r}
+role_exchange <- regulation_passes %>% filter(A != B) %>%
+  mutate(i = pmin(A, B), j = pmax(A, B)) %>% count(i, j, name = "passes")
+pairs <- as.data.frame(t(combn(roles, 2))) %>% as_tibble(.name_repair = "minimal")
+names(pairs) <- c("a", "b")
+comparison <- pairs %>% mutate(i = pmin(a, b), j = pmax(a, b),
+  partial_correlation = map2_dbl(a, b, ~ partial[.x, .y])) %>%
+  left_join(role_exchange, by = c("i", "j")) %>%
+  mutate(passes = replace_na(passes, 0L), selected = abs(partial_correlation) > 1e-6) %>%
+  select(i, j, passes, partial_correlation, selected) %>% arrange(desc(abs(partial_correlation)))
+knitr::kable(comparison, digits = 3)
+```
+
+```{r}
+
+
+#| fig-width: 10
+#| fig-height: 6
+
+nodes <- tibble(
+  name = c("GK", "CB", "FB/WB", "DM/CM", "AM/W", "FW"),
+  x = c(1.85, 1, -1, -1.85, -1, 1),
+  y = c(0, 0.85, 0.85, 0, -0.85, -0.85)
+)
+
+edges <- comparison %>%
+  filter(selected) %>%
+  mutate(
+    x = nodes$x[match(i, nodes$name)],
+    y = nodes$y[match(i, nodes$name)],
+    xend = nodes$x[match(j, nodes$name)],
+    yend = nodes$y[match(j, nodes$name)],
+    label_x = (x + xend)/2,
+    label_y = (y + yend)/2,
+    label = formatC(partial_correlation, digits = 2, format = "g"),
+    direction = ifelse(partial_correlation > 0, "Positive", "Negative")
+  )
+
+ggplot() +
+  geom_segment(
+    data = edges,
+    aes(x = x, y = y, xend = xend, yend = yend,
+        linewidth = abs(partial_correlation), color = direction),
+    alpha = 0.8
+  ) +
+  geom_label(
+    data = edges,
+    aes(x = label_x, y = label_y, label = label),
+    size = 3.5, fill = "white", label.size = 0,
+    label.padding = grid::unit(0.15, "lines")
+  ) +
+  geom_point(
+    data = nodes, aes(x, y),
+    shape = 21, size = 18, fill = "#D9EAF6",
+    color = "#163B65", stroke = 0.8
+  ) +
+  geom_text(
+    data = nodes, aes(x, y, label = name),
+    size = 3.8, fontface = "bold", color = "#163B65"
+  ) +
+  scale_color_manual(values = c(
+    "Positive" = "#2878B5", "Negative" = "#C45142"
+  )) +
+  scale_linewidth_continuous(range = c(0.3, 2.5), guide = "none") +
+  coord_equal(xlim = c(-2.2, 2.2), ylim = c(-1.2, 1.2)) +
+  labs(
+    title = "Role-Level Gaussian Graphical Model",
+    subtitle = "Estimated partial correlations between positional passing activities",
+    color = NULL
+  ) +
+  theme_void() +
+  theme(
+    plot.title = element_text(size = 18, face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(size = 11, hjust = 0.5, color = "grey40"),
+    legend.position = "bottom"
+  )
+
+```
+
+### Limitations and interpretation
+
+The GGM treats five-minute windows as working observations, but nearby windows and those within a match are not independent. Holding out whole matches reduces leakage during tuning; with only seven matches, uncertainty remains substantial. No causal effects or significance claims are made. The DAG predicts recipients among completed passes, conditional on roles and score state, and does not model unsuccessful passes, available teammates, or the dynamics of the next event. Future work could incorporate lineups, player availability, match time, opponent pressure, and additional tournaments, or use a time-indexed Markov model to describe successive passes within possessions.
